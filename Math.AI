@@ -1,0 +1,247 @@
+
+
+Run:
+    pip install sympy flask
+    python math_ai.py
+
+Then visit: http://127.0.0.1:5000/ (or call the /ask endpoint)
+
+Author: ChatGPT (example)
+"""
+
+from flask import Flask, request, jsonify, render_template_string
+import re
+from sympy import (
+    sympify, Symbol, symbols, Eq, solve, Derivative, diff, integrate, simplify,
+    limit, oo, N
+)
+from sympy.parsing.sympy_parser import parse_expr, standard_transformations, implicit_multiplication_application
+
+# Setup
+app = Flask(__name__)
+transformations = (standard_transformations + (implicit_multiplication_application,))
+
+# Basic intent detection using keywords
+INTENT_PATTERNS = {
+    "evaluate": re.compile(r"\b(evaluate|what is|compute|calculate|find the value of)\b", re.I),
+    "simplify": re.compile(r"\b(simplify|reduce)\b", re.I),
+    "solve": re.compile(r"\b(solve|roots|root|find x|find the solution)\b", re.I),
+    "derivative": re.compile(r"\b(derivative|differentiate|dy/dx|d/dx)\b", re.I),
+    "integral": re.compile(r"\b(integrate|integral|antiderivative)\b", re.I),
+    "limit": re.compile(r"\b(limit)\b", re.I),
+}
+
+# small helper to parse a math expression from plain text
+def extract_expression(text):
+    """
+    Try to extract the math expression from the user's question.
+    This is heuristic, but covers many common phrases:
+      - "derivative of x^2 + 3x"
+      - "integrate sin(x) dx"
+      - "solve x^2 - 4 = 0"
+      - "what is 3 + 4/5"
+    """
+    text = text.strip()
+    # remove question marks
+    text = text.replace("?", "")
+    # common phrase starters to remove
+    starters = [
+        r"what is", r"calculate", r"compute", r"evaluate", r"find", r"find the value of",
+        r"find the derivative of", r"what's the derivative of", r"what is the derivative of",
+    ]
+    s = text.lower()
+    for starter in starters:
+        s = re.sub(starter, "", s, flags=re.I).strip()
+
+    # If pattern "solve <expr> = <expr>"
+    m = re.search(r"solve\s+(.*)", text, flags=re.I)
+    if m:
+        return m.group(1).strip()
+
+    # If contains "derivative" get after 'derivative of' or 'differentiate'
+    m = re.search(r"(derivative of|differentiate|d/dx)\s*(.*)", text, flags=re.I)
+    if m:
+        return m.group(2).strip()
+
+    # integral: "integrate sin(x) dx" or "integral of sin(x)"
+    m = re.search(r"(integrate|integral of)\s*(.*)", text, flags=re.I)
+    if m:
+        return m.group(2).strip()
+
+    # limit: "limit as x->0 of sin(x)/x"
+    m = re.search(r"(limit.*of)\s*(.*)", text, flags=re.I)
+    if m:
+        return m.group(2).strip()
+
+    # generic attempt: remove words "of", "the", "by", "with"
+    # then return the last part that looks like a math expression
+    tokens = text.split()
+    # find first token that contains a digit or variable-like character
+    for i, t in enumerate(tokens):
+        if re.search(r"[0-9xyztπpie\^*/+\-()=]", t, re.I):
+            return " ".join(tokens[i:])
+    # fallback: try the whole text
+    return text
+
+def detect_intent(text):
+    for intent, pattern in INTENT_PATTERNS.items():
+        if pattern.search(text):
+            return intent
+    # default to evaluate
+    return "evaluate"
+
+def safe_parse(expr_text):
+    """Parse with sympy safely. Raises an exception if parse fails."""
+    # replace '^' with '**' for exponent shorthand
+    cleaned = expr_text.replace("^", "**")
+    # allow common constants
+    cleaned = cleaned.replace("pi", "pi").replace("e", "E")
+    return parse_expr(cleaned, transformations=transformations)
+
+def answer_question(question):
+    """
+    Main logic: determine intent, extract expression, use sympy
+    Returns: dict with keys: 'question', 'intent', 'expression', 'answer', 'steps' (optional)
+    """
+    intent = detect_intent(question)
+    expr_text = extract_expression(question)
+
+    result = {
+        "question": question,
+        "intent": intent,
+        "expression": expr_text,
+        "answer": None,
+        "steps": None,
+        "error": None
+    }
+
+    try:
+        if intent == "evaluate":
+            expr = safe_parse(expr_text)
+            # numeric evaluation when possible
+            numeric = N(expr)
+            result["answer"] = str(numeric)
+            result["steps"] = f"SymPy simplified expression: {str(simplify(expr))}"
+
+        elif intent == "simplify":
+            expr = safe_parse(expr_text)
+            simp = simplify(expr)
+            result["answer"] = str(simp)
+            result["steps"] = f"Simplified from: {str(expr)}"
+
+        elif intent == "solve":
+            # allow "expr = 0" or "left = right"
+            if "=" in expr_text:
+                left, right = expr_text.split("=", 1)
+                left_e = safe_parse(left)
+                right_e = safe_parse(right)
+                eq = Eq(left_e, right_e)
+                sols = solve(eq)
+            else:
+                expr = safe_parse(expr_text)
+                # try to determine variable
+                vars_ = list(expr.free_symbols)
+                if not vars_:
+                    # maybe the question omitted "= 0", so try to solve expr = 0
+                    eq = Eq(expr, 0)
+                    sols = solve(eq)
+                else:
+                    sols = solve(expr)
+            result["answer"] = str(sols)
+            result["steps"] = "Solutions found using sympy.solve()"
+
+        elif intent == "derivative":
+            expr = safe_parse(expr_text)
+            # determine variable (default x)
+            if expr.free_symbols:
+                var = list(expr.free_symbols)[0]
+            else:
+                var = Symbol('x')
+            deriv = diff(expr, var)
+            result["answer"] = str(deriv)
+            result["steps"] = f"d/d{var} of {expr} = {deriv}"
+
+        elif intent == "integral":
+            # user might write "sin(x) dx" — strip trailing dx
+            expr_text2 = re.sub(r"d[a-z]$", "", expr_text.strip())
+            expr = safe_parse(expr_text2)
+            if expr.free_symbols:
+                var = list(expr.free_symbols)[0]
+            else:
+                var = Symbol('x')
+            integral = integrate(expr, var)
+            result["answer"] = str(integral) + " + C"
+            result["steps"] = f"∫ {expr} d{var} = {integral} + C"
+
+        elif intent == "limit":
+            # expect something like "limit (sin(x)/x) as x->0"
+            m = re.search(r"(.*)as\s*([a-zA-Z]+)\s*->\s*([^\s]+)", expr_text, flags=re.I)
+            if m:
+                expr_part = m.group(1).strip()
+                varname = m.group(2)
+                pt = m.group(3)
+                expr = safe_parse(expr_part)
+                v = Symbol(varname)
+                # handle oo
+                if pt.lower() in ["infty", "oo", "infinity", "∞"]:
+                    pt_val = oo
+                else:
+                    pt_val = safe_parse(pt)
+                lim = limit(expr, v, pt_val)
+                result["answer"] = str(lim)
+                result["steps"] = f"limit of {expr} as {varname} -> {pt} is {lim}"
+            else:
+                # try naive parse
+                expr = safe_parse(expr_text)
+                result["answer"] = str(N(expr))
+
+        else:
+            # fallback - attempt to parse and evaluate
+            expr = safe_parse(expr_text)
+            result["answer"] = str(N(expr))
+    except Exception as e:
+        result["error"] = str(e)
+        result["answer"] = None
+
+    return result
+
+# Flask endpoints
+HTML_HOME = """
+<!doctype html>
+<title>Math AI</title>
+<h1>Math AI — Ask a math question</h1>
+<form method="post" action="/ask">
+  <input name="question" style="width:80%" placeholder="e.g. What is the derivative of x^2 + 3x?" />
+  <input type="submit" value="Ask">
+</form>
+<p>Examples:
+<ul>
+<li>What is 3 + 4/5?</li>
+<li>Differentiate x^3 + 2*x</li>
+<li>Integrate sin(x) dx</li>
+<li>Solve x^2 - 4 = 0</li>
+<li>Limit (sin(x)/x) as x->0</li>
+</ul>
+</p>
+"""
+
+@app.route("/", methods=["GET"])
+def home():
+    return render_template_string(HTML_HOME)
+
+@app.route("/ask", methods=["GET", "POST"])
+def ask():
+    if request.method == "POST":
+        q = request.form.get("question", "")
+    else:
+        q = request.args.get("q", "")
+    if not q:
+        return jsonify({"error": "Please provide a question as 'q' parameter or via form."}), 400
+
+    res = answer_question(q)
+    return jsonify(res)
+
+if __name__ == "__main__":
+    print("Starting Math AI server on http://127.0.0.1:5000/")
+    print("Try: http://127.0.0.1:5000/ask?q=What+is+the+derivative+of+x^2+%2B+3*x")
+    app.run(debug=True)
